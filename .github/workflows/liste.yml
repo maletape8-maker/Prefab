@@ -1,0 +1,148 @@
+name: Lister les boutons Debug (lecture seule)
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Lien direct de l'IPA d'origine (laisser vide si tu utilises release_tag)"
+        required: false
+        default: ""
+      release_tag:
+        description: "Tag d'une Release de ce depot qui contient l'IPA"
+        required: false
+        default: ""
+permissions:
+  contents: read
+jobs:
+  liste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Recuperer l'IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_URL: ${{ inputs.ipa_url }}
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -n "$REL_TAG" ]; then
+            gh release download "$REL_TAG" --repo "${{ github.repository }}" --pattern '*.ipa' --output game.ipa
+          elif [ -n "$IPA_URL" ]; then
+            URL="$IPA_URL"
+            case "$URL" in
+              *dropbox.com*) URL=$(echo "$URL" | sed -E 's/[?&]dl=0//; s/[?&]raw=1//'); case "$URL" in *\?*) URL="$URL&dl=1";; *) URL="$URL?dl=1";; esac ;;
+              *mediafire.com/file*|*mediafire.com/view*)
+                curl -sL -A "Mozilla/5.0" "$URL" -o page.html
+                D=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^"]+' page.html | head -1)
+                [ -z "$D" ] && D=$(grep -oE 'aria-label="Download file"[^>]*href="[^"]+"|href="[^"]+"[^>]*aria-label="Download file"' page.html | grep -oE 'https://[^"]+' | head -1)
+                if [ -z "$D" ]; then echo "Lien MediaFire non resolu : utilise un lien direct (Release GitHub ou Dropbox)"; exit 1; fi
+                URL="$D" ;;
+            esac
+            echo "Telechargement depuis : ${URL%%\?*}"
+            curl -L --fail -A "Mozilla/5.0" -o game.ipa "$URL"
+          elif [ -f game.ipa ]; then
+            echo "game.ipa trouve dans le depot"
+          else
+            echo "Aucun IPA : renseigne ipa_url ou release_tag"; exit 1
+          fi
+          ls -la game.ipa
+          if [ "$(head -c 2 game.ipa)" != "PK" ]; then
+            echo "ERREUR : le fichier telecharge n'est pas un IPA (ce n'est pas un zip). Debut du fichier :"
+            head -c 300 game.ipa; echo
+            echo "=> Ton lien n'est pas un lien direct. Utilise une Release GitHub ou un lien Dropbox."
+            exit 1
+          fi
+      - name: Dezipper l'IPA et installer UnityPy
+        run: |
+          mkdir ipa && unzip -q game.ipa -d ipa
+          pip install UnityPy
+      - name: Ecrire le script
+        run: |
+          cat > liste_boutons_debug.py <<'PYEOF'
+          """
+          Liste les boutons du panneau Debug (FreeMemoryButton, FPSCounterButton, ...) dans les fichiers Unity du jeu.
+          Il ne modifie rien : il affiche seulement dans quel fichier et sur quel GameObject ils se trouvent.
+
+          Utilisation :
+              pip install UnityPy
+              1) dezippe l'IPA (c'est un zip) pour avoir le dossier Payload/XXX.app/
+              2) python liste_boutons_debug.py "Payload/XXX.app/Data"
+          """
+          import os
+          import struct
+          import sys
+
+          import UnityPy
+
+          CLASSES = {
+              "FreeMemoryButton", "FPSCounterButton",
+              "CharacterInvincibleButton", "CharacterIgnoreObstaclesButton",
+              "DebugSettingsPopup", "SettingsPopup",
+          }
+
+
+          def script_name(env_objs, path_id):
+              """Nom de classe d'un MonoScript a partir de son pathID."""
+              o = env_objs.get(path_id)
+              if o is None:
+                  return None
+              try:
+                  s = o.read()
+                  return getattr(s, "m_ClassName", None) or getattr(s, "m_Name", None)
+              except Exception:
+                  return None
+
+
+          def scan(path):
+              try:
+                  env = UnityPy.load(path)
+              except Exception as e:
+                  print("  (illisible : %s)" % e)
+                  return
+              objs = {o.path_id: o for o in env.objects}
+              for o in env.objects:
+                  if o.type.name != "MonoBehaviour":
+                      continue
+                  raw = o.get_raw_data()
+                  # MonoBehaviour : m_GameObject (PPtr 12 octets), m_Enabled (1 octet + alignement), m_Script (PPtr 12 octets)
+                  try:
+                      go_file, go_id = struct.unpack_from("<iq", raw, 0)
+                      sc_file, sc_id = struct.unpack_from("<iq", raw, 16)
+                  except struct.error:
+                      continue
+                  name = script_name(objs, sc_id) if sc_file == 0 else None
+                  if name not in CLASSES:
+                      continue
+                  go_name = "?"
+                  g = objs.get(go_id)
+                  if g is not None:
+                      try:
+                          go_name = g.read().m_Name
+                      except Exception:
+                          pass
+                  print("%-34s GameObject=%-30s pathID=%d  fichier=%s" % (name, go_name, o.path_id, os.path.basename(path)))
+
+
+          def main():
+              root = sys.argv[1] if len(sys.argv) > 1 else "."
+              for dp, _, files in os.walk(root):
+                  for f in files:
+                      p = os.path.join(dp, f)
+                      if f.endswith((".bundle", ".assets", ".unity3d")) or f.startswith(("level", "sharedassets")) or "." not in f:
+                          if os.path.getsize(p) < 1024:
+                              continue
+                          print(p)
+                          scan(p)
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+      - name: Lister les boutons
+        run: |
+          APP=$(ls -d ipa/Payload/*.app | head -1)
+          echo "Dossier : $APP/Data"
+          python3 liste_boutons_debug.py "$APP/Data" | tee liste.txt
+          echo "---- lignes trouvees : $(grep -c 'GameObject=' liste.txt)"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: liste-boutons
+          path: liste.txt
