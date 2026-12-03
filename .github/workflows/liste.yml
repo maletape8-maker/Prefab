@@ -1,4 +1,4 @@
-name: Lister les boutons Debug (lecture seule)
+name: Lister boutons V3
 on:
   workflow_dispatch:
     inputs:
@@ -60,66 +60,82 @@ jobs:
           import os, re, struct, sys, collections
           import UnityPy
 
-          PAT = re.compile(r"Debug|Settings|FreeMemory|FPSCounter|Invincible|IgnoreObstacles", re.I)
+          PAT = re.compile(r"Debug|SettingsPopup|FreeMemory|FPSCounter|Invincible|IgnoreObstacles", re.I)
 
-          def scan(path):
+          app = sys.argv[1]
+          data_dir = os.path.join(app, "Data")
+          print("VERSION 3 - Chargement de", data_dir)
+          env = UnityPy.load(data_dir)
+          by_file = {}
+          for o in env.objects:
+              by_file.setdefault(os.path.basename(o.assets_file.name).lower(), {})[o.path_id] = o
+          print("fichiers charges :", ", ".join("%s(%d)" % (k, len(v)) for k, v in by_file.items()))
+
+          script_cache = {}
+          def class_of(o, sc_file, sc_id):
+              key = (id(o.assets_file), sc_file, sc_id)
+              if key in script_cache:
+                  return script_cache[key]
+              name = None
               try:
-                  env = UnityPy.load(path)
-                  objs = {o.path_id: o for o in env.objects}
+                  if sc_file == 0:
+                      f = os.path.basename(o.assets_file.name).lower()
+                  else:
+                      ext = o.assets_file.externals[sc_file - 1]
+                      f = os.path.basename(ext.path.replace("\\", "/")).lower()
+                  so = by_file.get(f, {}).get(sc_id)
+                  if so is None:
+                      for k, v in by_file.items():
+                          if k.startswith(f) or f.startswith(k):
+                              so = v.get(sc_id)
+                              if so is not None:
+                                  break
+                  if so is not None:
+                      name = so.read().m_ClassName
               except Exception as e:
-                  print("  illisible (%s)" % str(e)[:80])
-                  return
-              total = 0
-              mb = 0
-              classes = collections.Counter()
-              hits = []
-              for o in env.objects:
-                  total += 1
-                  if o.type.name != "MonoBehaviour":
-                      continue
-                  mb += 1
-                  try:
-                      raw = o.get_raw_data()
-                      go_id = struct.unpack_from("<q", raw, 4)[0]
-                      sc_file, sc_id = struct.unpack_from("<iq", raw, 16)
-                      so = objs.get(sc_id) if sc_file == 0 else None
-                      name = so.read().m_ClassName if so is not None else None
-                  except Exception:
-                      continue
-                  if not name:
-                      continue
-                  classes[name] += 1
-                  if PAT.search(name):
-                      go_name = "?"
-                      g = objs.get(go_id)
-                      if g is not None:
-                          try:
-                              go_name = g.read().m_Name
-                          except Exception:
-                              pass
-                      hits.append("    %-34s GameObject=%s" % (name, go_name))
-              print("  %d objets, %d MonoBehaviour, %d classes differentes" % (total, mb, len(classes)))
-              for h in hits[:80]:
-                  print(h)
+                  name = None
+              script_cache[key] = name
+              return name
 
-          root = sys.argv[1]
-          print("=== FICHIERS (plus de 50 Ko) ===")
-          for dp, _, files in os.walk(root):
-              for f in sorted(files):
-                  p = os.path.join(dp, f)
-                  if os.path.getsize(p) > 50000:
-                      print("%10d  %s" % (os.path.getsize(p), os.path.relpath(p, root)))
+          def go_name_of(o, go_id):
+              try:
+                  f = os.path.basename(o.assets_file.name).lower()
+                  g = by_file.get(f, {}).get(go_id)
+                  return g.read().m_Name if g is not None else "?"
+              except Exception:
+                  return "?"
+
+          classes = collections.Counter()
+          hits = []
+          unresolved = 0
+          for o in env.objects:
+              if o.type.name != "MonoBehaviour":
+                  continue
+              try:
+                  raw = o.get_raw_data()
+                  go_file, go_id = struct.unpack_from("<iq", raw, 0)
+                  sc_file, sc_id = struct.unpack_from("<iq", raw, 16)
+              except Exception:
+                  continue
+              name = class_of(o, sc_file, sc_id)
+              if not name:
+                  unresolved += 1
+                  continue
+              classes[name] += 1
+              if PAT.search(name):
+                  hits.append((name, os.path.basename(o.assets_file.name), o.path_id, go_name_of(o, go_id)))
+
           print()
-          print("=== LECTURE UNITY ===")
-          for dp, _, files in os.walk(root):
-              for f in sorted(files):
-                  p = os.path.join(dp, f)
-                  if os.path.getsize(p) < 2000 or f.endswith((".resS", ".resource", ".png", ".jpg", ".dylib", ".plist", ".mobileprovision")):
-                      continue
-                  with open(p, "rb") as fh:
-                      head = fh.read(8)
-                  print(os.path.relpath(p, root), head[:8].hex())
-                  scan(p)
+          print("MonoBehaviour : %d resolus, %d non resolus, %d classes" % (sum(classes.values()), unresolved, len(classes)))
+          print()
+          print("=== CLASSES TROUVEES (Debug / Settings / boutons) ===")
+          for name, f, pid, go in sorted(hits):
+              print("%-36s GameObject=%-28s pathID=%-8d fichier=%s" % (name, go, pid, f))
+          print()
+          print("=== TOUTES LES CLASSES UI.DebugPopup / *Button* (nombre) ===")
+          for n, c in sorted(classes.items()):
+              if re.search(r"Button", n):
+                  print("%5d  %s" % (c, n))
           PYEOF
       - name: Lister les boutons
         run: |
@@ -129,5 +145,5 @@ jobs:
           echo "---- lignes trouvees : $(grep -c 'GameObject=' liste.txt)"
       - uses: actions/upload-artifact@v5
         with:
-          name: liste-boutons
+          name: liste-boutons-v3
           path: liste.txt
