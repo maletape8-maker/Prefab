@@ -57,90 +57,75 @@ jobs:
       - name: Ecrire le script
         run: |
           cat > liste_boutons_debug.py <<'PYEOF'
-          """
-          Liste les boutons du panneau Debug (FreeMemoryButton, FPSCounterButton, ...) dans les fichiers Unity du jeu.
-          Il ne modifie rien : il affiche seulement dans quel fichier et sur quel GameObject ils se trouvent.
-
-          Utilisation :
-              pip install UnityPy
-              1) dezippe l'IPA (c'est un zip) pour avoir le dossier Payload/XXX.app/
-              2) python liste_boutons_debug.py "Payload/XXX.app/Data"
-          """
-          import os
-          import struct
-          import sys
-
+          import os, re, struct, sys, collections
           import UnityPy
 
-          CLASSES = {
-              "FreeMemoryButton", "FPSCounterButton",
-              "CharacterInvincibleButton", "CharacterIgnoreObstaclesButton",
-              "DebugSettingsPopup", "SettingsPopup",
-          }
-
-
-          def script_name(env_objs, path_id):
-              """Nom de classe d'un MonoScript a partir de son pathID."""
-              o = env_objs.get(path_id)
-              if o is None:
-                  return None
-              try:
-                  s = o.read()
-                  return getattr(s, "m_ClassName", None) or getattr(s, "m_Name", None)
-              except Exception:
-                  return None
-
+          PAT = re.compile(r"Debug|Settings|FreeMemory|FPSCounter|Invincible|IgnoreObstacles", re.I)
 
           def scan(path):
               try:
                   env = UnityPy.load(path)
+                  objs = {o.path_id: o for o in env.objects}
               except Exception as e:
-                  print("  (illisible : %s)" % e)
+                  print("  illisible (%s)" % str(e)[:80])
                   return
-              objs = {o.path_id: o for o in env.objects}
+              total = 0
+              mb = 0
+              classes = collections.Counter()
+              hits = []
               for o in env.objects:
+                  total += 1
                   if o.type.name != "MonoBehaviour":
                       continue
-                  raw = o.get_raw_data()
-                  # MonoBehaviour : m_GameObject (PPtr 12 octets), m_Enabled (1 octet + alignement), m_Script (PPtr 12 octets)
+                  mb += 1
                   try:
-                      go_file, go_id = struct.unpack_from("<iq", raw, 0)
+                      raw = o.get_raw_data()
+                      go_id = struct.unpack_from("<q", raw, 4)[0]
                       sc_file, sc_id = struct.unpack_from("<iq", raw, 16)
-                  except struct.error:
+                      so = objs.get(sc_id) if sc_file == 0 else None
+                      name = so.read().m_ClassName if so is not None else None
+                  except Exception:
                       continue
-                  name = script_name(objs, sc_id) if sc_file == 0 else None
-                  if name not in CLASSES:
+                  if not name:
                       continue
-                  go_name = "?"
-                  g = objs.get(go_id)
-                  if g is not None:
-                      try:
-                          go_name = g.read().m_Name
-                      except Exception:
-                          pass
-                  print("%-34s GameObject=%-30s pathID=%d  fichier=%s" % (name, go_name, o.path_id, os.path.basename(path)))
+                  classes[name] += 1
+                  if PAT.search(name):
+                      go_name = "?"
+                      g = objs.get(go_id)
+                      if g is not None:
+                          try:
+                              go_name = g.read().m_Name
+                          except Exception:
+                              pass
+                      hits.append("    %-34s GameObject=%s" % (name, go_name))
+              print("  %d objets, %d MonoBehaviour, %d classes differentes" % (total, mb, len(classes)))
+              for h in hits[:80]:
+                  print(h)
 
-
-          def main():
-              root = sys.argv[1] if len(sys.argv) > 1 else "."
-              for dp, _, files in os.walk(root):
-                  for f in files:
-                      p = os.path.join(dp, f)
-                      if f.endswith((".bundle", ".assets", ".unity3d")) or f.startswith(("level", "sharedassets")) or "." not in f:
-                          if os.path.getsize(p) < 1024:
-                              continue
-                          print(p)
-                          scan(p)
-
-
-          if __name__ == "__main__":
-              main()
+          root = sys.argv[1]
+          print("=== FICHIERS (plus de 50 Ko) ===")
+          for dp, _, files in os.walk(root):
+              for f in sorted(files):
+                  p = os.path.join(dp, f)
+                  if os.path.getsize(p) > 50000:
+                      print("%10d  %s" % (os.path.getsize(p), os.path.relpath(p, root)))
+          print()
+          print("=== LECTURE UNITY ===")
+          for dp, _, files in os.walk(root):
+              for f in sorted(files):
+                  p = os.path.join(dp, f)
+                  if os.path.getsize(p) < 2000 or f.endswith((".resS", ".resource", ".png", ".jpg", ".dylib", ".plist", ".mobileprovision")):
+                      continue
+                  with open(p, "rb") as fh:
+                      head = fh.read(8)
+                  print(os.path.relpath(p, root), head[:8].hex())
+                  scan(p)
           PYEOF
       - name: Lister les boutons
         run: |
           APP=$(ls -d ipa/Payload/*.app | head -1)
           echo "Dossier : $APP/Data"
-          python3 liste_boutons_debug.py "$APP/Data" | tee liste.txt
+          python3 liste_boutons_debug.py "$APP" 2>&1 | tee liste.txt
           echo "---- lignes trouvees : $(grep -c 'GameObject=' liste.txt)"
       - uses: actions/upload-artifact@v5
         with:
