@@ -1,0 +1,200 @@
+name: Diagnostic BARRIERES (ne modifie rien)
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Lien direct de l'IPA (laisser vide si tu utilises release_tag)"
+        required: false
+        default: ""
+      release_tag:
+        description: "Tag d'une Release de ce depot qui contient l'IPA (marche meme en prive)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+jobs:
+  tree:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Recuperer l'IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_URL: ${{ inputs.ipa_url }}
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -n "$REL_TAG" ]; then
+            gh release download "$REL_TAG" --repo "${{ github.repository }}" --pattern '*.ipa' --output game.ipa
+          elif [ -n "$IPA_URL" ]; then
+            URL="$IPA_URL"
+            case "$URL" in
+              *dropbox.com*) URL=$(echo "$URL" | sed -E 's/[?&]dl=0//; s/[?&]raw=1//'); case "$URL" in *\?*) URL="$URL&dl=1";; *) URL="$URL?dl=1";; esac ;;
+              *mediafire.com/*)
+                echo "MediaFire detecte : recherche du lien direct"
+                curl -sL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36" "$URL" -o page.html
+                D=$(grep -oE 'data-scrambled-url="[^"]+"' page.html | head -1 | sed -E 's/.*="([^"]+)"/\1/' | base64 -d 2>/dev/null || true)
+                [ -z "$D" ] && D=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^"'"'"' <>]+' page.html | head -1)
+                if [ -z "$D" ]; then echo "Lien MediaFire non resolu (debut de la page ci-dessous). Utilise une Release GitHub ou Dropbox."; head -c 400 page.html; echo; exit 1; fi
+                echo "Lien direct MediaFire trouve : ${D%%\?*}"
+                URL="$D" ;;
+            esac
+            echo "Telechargement depuis : ${URL%%\?*}"
+            curl -L --fail -A "Mozilla/5.0" -o game.ipa "$URL"
+          elif [ -f game.ipa ]; then
+            echo "game.ipa trouve dans le depot"
+          else
+            echo "Aucun IPA : renseigne ipa_url ou release_tag"; exit 1
+          fi
+          ls -la game.ipa
+          if [ "$(head -c 2 game.ipa)" != "PK" ]; then
+            echo "ERREUR : le fichier telecharge n'est pas un IPA (ce n'est pas un zip)."
+            exit 1
+          fi
+      - name: Arborescence barrieres
+        run: |
+          pip install UnityPy
+          mkdir -p out
+          cat > tree.py <<'PYEOF'
+          import UnityPy, zipfile, os, re, sys, struct
+          FILT = ''
+          KEYS = ('train', 'coin', 'ramp')
+          def fatal(msg):
+              sys.exit('ERREUR : ' + msg)
+          def die(msg):
+              raise RuntimeError(msg)
+          z = zipfile.ZipFile('game.ipa')
+          plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
+          base = plist[:-len('Info.plist')]
+          names = z.namelist()
+          member_direct = base + 'Data/resources.assets'
+          member_bundle = base + 'Data/data.unity3d'
+          if member_direct in names:
+              member, in_bundle = member_direct, False
+          elif member_bundle in names:
+              member, in_bundle = member_bundle, True
+          else:
+              fatal('ni Data/resources.assets ni Data/data.unity3d dans l\'IPA')
+          os.makedirs('tm', exist_ok=True)
+          z.extract(member, 'tm')
+          path = os.path.join('tm', member)
+          def pick_resources(env_):
+              cands = [a for a in (getattr(env_, 'assets', None) or []) if hasattr(a, 'objects')]
+              if not in_bundle:
+                  return cands[0] if cands else getattr(env_, 'file', None)
+              for a in cands:
+                  if str(getattr(a, 'name', '') or '').endswith('resources.assets'):
+                      return a
+              for a in cands:
+                  try:
+                      r = a.objects.get(9417)
+                      if r is not None and r.type.name == 'GameObject' and r.peek_name() == 'DefaultRoute':
+                          return a
+                  except Exception:
+                      pass
+              return None
+          env = UnityPy.load(path)
+          af = pick_resources(env)
+          if af is None or not hasattr(af, 'objects'):
+              fatal('resources.assets introuvable / illisible')
+          objs = af.objects
+          print('resources.assets :', len(objs), 'objets')
+          def deref(pp):
+              for nm in ('deref', 'get_obj'):
+                  f = getattr(pp, nm, None)
+                  if f:
+                      try:
+                          r = f()
+                          if r is not None:
+                              return r
+                      except Exception:
+                          pass
+              return None
+          def read_obj(o):
+              try:
+                  return o.read()
+              except Exception as e:
+                  die('lecture impossible (%r)' % (e,))
+          def comp_list(go):
+              res = []
+              comps = getattr(go, 'm_Components', None)
+              if comps is None:
+                  comps = getattr(go, 'm_Component', [])
+              for c in comps:
+                  pp = getattr(c, 'component', c)
+                  o = deref(pp)
+                  if o is None:
+                      die('composant illisible')
+                  res.append((o.type.name, o))
+              return res
+          def name_of(go_reader):
+              return read_obj(go_reader).m_Name
+          def transform_of(go_reader):
+              for tname, o in comp_list(read_obj(go_reader)):
+                  if tname in ('Transform', 'RectTransform'):
+                      return o
+              die('pas de Transform')
+          def children_of(go_reader):
+              t = read_obj(transform_of(go_reader))
+              res = []
+              for ch in t.m_Children:
+                  cto = deref(ch)
+                  ct = read_obj(cto) if cto is not None else None
+                  cgo = deref(ct.m_GameObject) if ct is not None else None
+                  if cgo is None:
+                      die('enfant illisible')
+                  res.append(cgo)
+              return res
+          # ---------- diagnostic barrieres ----------
+          from collections import Counter
+          def pos(go):
+              p = read_obj(transform_of(go)).m_LocalPosition
+              return p.x, p.y, p.z
+          def dump(go, depth, o_, budget, maxd=10):
+              if budget[0] <= 0:
+                  return
+              budget[0] -= 1
+              try:
+                  x, y, z = pos(go)
+                  comps = [t for t, _ in comp_list(read_obj(go)) if t not in ('Transform', 'RectTransform')]
+                  act = getattr(read_obj(go), 'm_IsActive', '?')
+                  kids = children_of(go) if depth < maxd else []
+              except RuntimeError:
+                  x = y = z = 0
+                  comps = ['?']
+                  act = '?'
+                  kids = []
+              o_.append('%s- %s  pos(%.1f, %.1f, %.1f) actif=%s %s' % ('  ' * depth, name_of(go), x, y, z, act, ','.join(comps)))
+              for c in kids:
+                  dump(c, depth + 1, o_, budget, maxd)
+          out = []
+          cnt = Counter()
+          target = None
+          for pid, o in objs.items():
+              if o.type.name != 'GameObject':
+                  continue
+              try:
+                  nm = o.peek_name()
+              except Exception:
+                  continue
+              if 'blocker' in nm.lower():
+                  cnt[nm] += 1
+              if nm == 'blocker_w_coins_group':
+                  target = o
+          out.append('# 1) noms contenant "blocker" (nom : nombre)')
+          for k, v in sorted(cnt.items()):
+              out.append('  %s : %d' % (k, v))
+          out.append('\n# 2) arborescence de blocker_w_coins_group (positions locales, actif)')
+          if target is None:
+              out.append('introuvable')
+          else:
+              dump(target, 0, out, [1500], 10)
+          with open('out/barrieres_tree.txt', 'w', encoding='utf-8') as w:
+              w.write('\n'.join(out) + '\n')
+          print('ecrit : out/barrieres_tree.txt,', len(out), 'lignes')
+          PYEOF
+          python3 tree.py
+          ls -la out
+      - uses: actions/upload-artifact@v5
+        with:
+          name: barrieres-tree
+          path: out/barrieres_tree.txt
